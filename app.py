@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WiFi Guard —— 独立窗口版图形界面 (macOS, tkinter)，支持中英文切换。
+WiFi Guard —— 独立窗口版图形界面 (macOS / Windows, tkinter)，支持中英文切换。
 
 用法:
     python3 app.py
 """
 
 import os
-# 抑制 macOS 上 Tk(CoreFoundation) 与后台线程调用外部命令时的 fork 警告
-os.environ.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
+import sys
+
+IS_WINDOWS = sys.platform.startswith("win")
+IS_MACOS = sys.platform == "darwin"
+
+if IS_MACOS:
+    # 抑制 macOS 上 Tk(CoreFoundation) 与后台线程调用外部命令时的 fork 警告
+    os.environ.setdefault("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES")
 
 import json
 import threading
@@ -48,7 +54,11 @@ BLUE = "#1f6feb"
 RED = "#f85149"
 YELLOW = "#e3b341"
 GREEN = "#3fb950"
-FONT = "PingFang SC"
+FONT = "PingFang SC" if IS_MACOS else ("Microsoft YaHei UI" if IS_WINDOWS
+                                       else "Noto Sans CJK SC")
+# "pointinghand" 是 macOS Aqua 专属光标名，Windows/Linux 上会报错；
+# "hand2" 是 Tk 标准跨平台指针光标，三端都能用
+HAND_CURSOR = "pointinghand" if IS_MACOS else "hand2"
 
 ROW_BG = {"HIGH": "#3a1d1d", "MED": "#3a331a", "OK": CARD}
 
@@ -66,6 +76,13 @@ STRINGS = {
         "chk_online": "联网查询厂商（更准）",
         "lang_btn": "EN",
         "stat_idle": "点击上方按钮开始扫描",
+        "section_overview": "网络概览",
+        "section_devices": "已发现设备",
+        "metric_total": "设备总数",
+        "metric_high": "高危设备",
+        "metric_med": "需要核实",
+        "metric_ok": "正常设备",
+        "status_ready": "系统就绪",
         "col_ip": "IP 地址", "col_mac": "MAC 地址",
         "col_name": "设备名 / 厂商", "col_risk": "风险",
         "risk_HIGH": "⚠️ 高危", "risk_MED": "⚠️ 注意", "risk_OK": "正常",
@@ -108,6 +125,13 @@ STRINGS = {
         "chk_online": "Online vendor lookup",
         "lang_btn": "中",
         "stat_idle": "Click a button above to start scanning",
+        "section_overview": "NETWORK OVERVIEW",
+        "section_devices": "DISCOVERED DEVICES",
+        "metric_total": "TOTAL DEVICES",
+        "metric_high": "HIGH RISK",
+        "metric_med": "REVIEW",
+        "metric_ok": "NORMAL",
+        "status_ready": "SYSTEM READY",
         "col_ip": "IP Address", "col_mac": "MAC Address",
         "col_name": "Device / Vendor", "col_risk": "Risk",
         "risk_HIGH": "⚠️ High", "risk_MED": "⚠️ Warn", "risk_OK": "OK",
@@ -161,7 +185,7 @@ class AppleButton(tk.Canvas):
     def __init__(self, parent, text, command, kind="primary",
                  width=176, height=40, parentbg=BG):
         super().__init__(parent, width=width, height=height, bg=parentbg,
-                         highlightthickness=0, bd=0, cursor="pointinghand")
+                         highlightthickness=0, bd=0, cursor=HAND_CURSOR)
         self._kind = kind
         self._cmd = command
         self._enabled = True
@@ -211,7 +235,7 @@ class AppleButton(tk.Canvas):
 
     def set_enabled(self, on):
         self._enabled = on
-        self.config(cursor="pointinghand" if on else "arrow")
+        self.config(cursor=HAND_CURSOR if on else "arrow")
         self._paint()
 
     def set_text(self, text):
@@ -271,6 +295,14 @@ class App:
         for c in ("ip", "mac", "name", "risk"):
             self.tree.heading(c, text=self.t("col_" + c), anchor="w")
         self.tip_lbl.config(text=self.t("tip"))
+        if not self.monitoring:
+            self.nav_status.config(text="●  " + self.t("status_ready"))
+        self.overview_lbl.config(text=self.t("section_overview"))
+        self.devices_lbl.config(text=self.t("section_devices"))
+        self.metric_labels["total"].config(text=self.t("metric_total"))
+        self.metric_labels["high"].config(text=self.t("metric_high"))
+        self.metric_labels["med"].config(text=self.t("metric_med"))
+        self.metric_labels["ok"].config(text=self.t("metric_ok"))
         # 刷新已显示的行（风险标签、未知设备名随语言变）
         for iid in self.tree.get_children():
             x = self._rows.get(iid)
@@ -286,68 +318,114 @@ class App:
     def _build(self):
         r = self.root
         r.title(self.t("window_title"))
-        r.geometry("880x620")
-        r.minsize(760, 500)
+        r.geometry("1080x720")
+        r.minsize(900, 620)
         r.configure(bg=BG)
 
-        # 顶部标题栏
-        head = tk.Frame(r, bg=BLUE, height=70)
-        head.pack(fill="x")
-        head.pack_propagate(False)
-        tk.Label(head, text="🛡️", bg=BLUE, fg="#fff",
-                 font=(FONT, 30)).pack(side="left", padx=(22, 12))
-        box = tk.Frame(head, bg=BLUE)
+        # Tesla-inspired shell: black navigation, quiet blue accents, generous spacing.
+        nav = tk.Frame(r, bg="#111419", height=76,
+                       highlightbackground="#242a33", highlightthickness=1)
+        nav.pack(fill="x")
+        nav.pack_propagate(False)
+        brand = tk.Frame(nav, bg="#111419")
+        brand.pack(side="left", padx=(28, 18))
+        tk.Label(brand, text="W", bg="#111419", fg="#ffffff",
+                 font=("Helvetica", 20, "bold")).pack(side="left", padx=(0, 12))
+        box = tk.Frame(brand, bg="#111419")
         box.pack(side="left")
-        tk.Label(box, text="WiFi Guard", bg=BLUE, fg="#fff",
-                 font=(FONT, 20, "bold")).pack(anchor="w")
-        self.subtitle_lbl = tk.Label(box, text=self.t("subtitle"), bg=BLUE,
-                                     fg="#dbe7ff", font=(FONT, 12))
+        tk.Label(box, text="WiFi Guard", bg="#111419", fg="#ffffff",
+                 font=(FONT, 18, "bold")).pack(anchor="w")
+        self.subtitle_lbl = tk.Label(box, text=self.t("subtitle"), bg="#111419",
+                                     fg="#7d8795", font=(FONT, 10))
         self.subtitle_lbl.pack(anchor="w")
+        self.nav_status = tk.Label(nav, text="●  " + self.t("status_ready"),
+                                   bg="#111419", fg="#65d9a6", font=(FONT, 10))
+        self.nav_status.pack(side="right", padx=(0, 20))
 
-        # 工具栏
+        # Action rail
         bar = tk.Frame(r, bg=BG)
-        bar.pack(fill="x", padx=20, pady=(16, 8))
+        bar.pack(fill="x", padx=30, pady=(24, 12))
         self.scan_btn = AppleButton(bar, self.t("btn_scan"), self.scan_lan,
-                                    "primary", width=186)
+                                    "primary", width=190, height=42, parentbg=BG)
         self.scan_btn.pack(side="left")
         self.wifi_btn = AppleButton(bar, self.t("btn_wifi"), self.scan_wifi,
-                                    "secondary", width=176)
-        self.wifi_btn.pack(side="left", padx=12)
+                                    "secondary", width=176, height=42, parentbg=BG)
+        self.wifi_btn.pack(side="left", padx=10)
         self.mon_btn = AppleButton(bar, self.t("mon_off"), self.toggle_monitor,
-                                   "secondary", width=158)
-        self.mon_btn.pack(side="left", padx=(0, 10))
-        # 语言切换（最右）
+                                   "secondary", width=158, height=42, parentbg=BG)
+        self.mon_btn.pack(side="left", padx=(0, 14))
         self.lang_btn = AppleButton(bar, self.t("lang_btn"), self.toggle_lang,
-                                    "secondary", width=52)
+                                    "secondary", width=52, height=42, parentbg=BG)
         self.lang_btn.pack(side="right")
         self.chk = tk.Checkbutton(bar, text=self.t("chk_online"),
                                   variable=self.online, command=self._save_online,
                                   bg=BG, fg=SUB, font=(FONT, 12), selectcolor=CARD,
                                   activebackground=BG, activeforeground=FG,
                                   bd=0, highlightthickness=0)
-        self.chk.pack(side="left", padx=6)
+        self.chk.pack(side="left", padx=4)
 
-        # 统计条
+        # Overview heading and status line
+        self.overview_lbl = tk.Label(r, text=self.t("section_overview"), bg=BG,
+                                     fg="#7d8795", font=(FONT, 10, "bold"),
+                                     anchor="w")
+        self.overview_lbl.pack(fill="x", padx=30, pady=(6, 10))
         self.stat = tk.Label(r, text=self.t("stat_idle"), bg=BG, fg=SUB,
-                             font=(FONT, 13), anchor="w")
-        self.stat.pack(fill="x", padx=22, pady=(2, 8))
+                             font=(FONT, 11), anchor="w")
+        self.stat.pack(fill="x", padx=30, pady=(0, 12))
 
-        # 表格
-        wrap = tk.Frame(r, bg=BG)
-        wrap.pack(fill="both", expand=True, padx=20)
+        # Metric cards
+        metrics = tk.Frame(r, bg=BG)
+        metrics.pack(fill="x", padx=30, pady=(0, 24))
+        self.metric_values = {}
+        self.metric_labels = {}
+        metric_specs = [("total", "#4da3ff"), ("high", "#ff5c64"),
+                        ("med", "#f2b84b"), ("ok", "#63d6a0")]
+        for key, accent in metric_specs:
+            card = tk.Frame(metrics, bg="#15191f", height=84,
+                            highlightbackground="#252c35", highlightthickness=1)
+            card.pack(side="left", fill="x", expand=True, padx=(0, 10))
+            card.pack_propagate(False)
+            stripe = tk.Frame(card, bg=accent, width=4)
+            stripe.pack(side="left", fill="y")
+            inside = tk.Frame(card, bg="#15191f")
+            inside.pack(fill="both", expand=True, padx=16, pady=12)
+            value = tk.Label(inside, text="—", bg="#15191f", fg="#f4f7fb",
+                             font=("Helvetica", 22, "bold"), anchor="w")
+            value.pack(anchor="w")
+            label = tk.Label(inside, text=self.t("metric_" + key),
+                             bg="#15191f", fg="#7d8795", font=(FONT, 9),
+                             anchor="w")
+            label.pack(anchor="w")
+            self.metric_values[key] = value
+            self.metric_labels[key] = label
+
+        # Devices panel
+        panel_head = tk.Frame(r, bg=BG)
+        panel_head.pack(fill="x", padx=30, pady=(0, 10))
+        self.devices_lbl = tk.Label(panel_head, text=self.t("section_devices"),
+                                    bg=BG, fg="#7d8795", font=(FONT, 10, "bold"),
+                                    anchor="w")
+        self.devices_lbl.pack(side="left")
+        tk.Label(panel_head, text="LIVE NETWORK INVENTORY", bg=BG, fg="#4d5867",
+                 font=("Helvetica", 8, "bold")).pack(side="right")
+
+        wrap = tk.Frame(r, bg="#15191f", highlightbackground="#252c35",
+                        highlightthickness=1)
+        wrap.pack(fill="both", expand=True, padx=30)
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("Treeview", background=CARD, fieldbackground=CARD,
-                        foreground=FG, rowheight=30, borderwidth=0,
-                        font=(FONT, 13))
-        style.configure("Treeview.Heading", background="#1c2128",
-                        foreground=SUB, font=(FONT, 12, "bold"),
-                        borderwidth=0, relief="flat")
-        style.map("Treeview", background=[("selected", BLUE)])
+        style.configure("Treeview", background="#15191f", fieldbackground="#15191f",
+                        foreground=FG, rowheight=34, borderwidth=0,
+                        font=(FONT, 11), relief="flat")
+        style.configure("Treeview.Heading", background="#1b2028",
+                        foreground="#8792a2", font=(FONT, 10, "bold"),
+                        borderwidth=0, relief="flat", padding=(8, 10))
+        style.map("Treeview", background=[("selected", "#214c78")],
+                  foreground=[("selected", "#ffffff")])
 
         cols = ("ip", "mac", "name", "risk")
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings")
-        widths = {"ip": 130, "mac": 160, "name": 340, "risk": 90}
+        widths = {"ip": 150, "mac": 180, "name": 390, "risk": 110}
         for c in cols:
             self.tree.heading(c, text=self.t("col_" + c), anchor="w")
             self.tree.column(c, width=widths[c], anchor="w")
@@ -365,13 +443,13 @@ class App:
         self.detail = tk.Label(r, text="", bg=BG, fg=YELLOW,
                                font=(FONT, 12), anchor="w", wraplength=820,
                                justify="left")
-        self.detail.pack(fill="x", padx=22, pady=(6, 2))
+        self.detail.pack(fill="x", padx=30, pady=(10, 2))
 
         # 底部提示
         self.tip_lbl = tk.Label(r, text=self.t("tip"), bg=CARD, fg=SUB,
-                                font=(FONT, 11), wraplength=840, justify="left",
+                                font=(FONT, 10), wraplength=1020, justify="left",
                                 anchor="w", padx=14, pady=10)
-        self.tip_lbl.pack(fill="x", padx=20, pady=12)
+        self.tip_lbl.pack(fill="x", padx=30, pady=(10, 20))
 
         self._rows = {}  # iid -> device dict
 
@@ -380,10 +458,19 @@ class App:
         self.scan_btn.set_enabled(not on)
         self.wifi_btn.set_enabled(not on)
 
+    def _set_metrics(self, total=0, high=0, med=0, ok=0):
+        """Update the four quiet status cards without changing scan behavior."""
+        if not hasattr(self, "metric_values"):
+            return
+        for key, value in (("total", total), ("high", high),
+                           ("med", med), ("ok", ok)):
+            self.metric_values[key].config(text=str(value))
+
     def scan_lan(self):
         self._busy(True)
         self.detail.config(text="")
         self.stat.config(text=self.t("scanning"), fg=BLUE)
+        self.nav_status.config(text="●  " + self.t("scanning"), fg=BLUE)
         for i in self.tree.get_children():
             self.tree.delete(i)
         self._rows.clear()
@@ -407,6 +494,8 @@ class App:
         devs = d.get("devices", [])
         high = sum(1 for x in devs if x["risk"] == "HIGH")
         med = sum(1 for x in devs if x["risk"] == "MED")
+        self._set_metrics(len(devs), high, med, len(devs) - high - med)
+        self.nav_status.config(text="●  " + self.t("status_ready"), fg="#65d9a6")
         meta = self.t("meta", ip=d["myip"], iface=d["iface"], net=d["net"])
         summary = self.t("summary", n=len(devs), h=high, m=med,
                          o=len(devs) - high - med)
@@ -437,6 +526,7 @@ class App:
             self.scan_btn.set_enabled(True)
             self.wifi_btn.set_enabled(True)
             self.stat.config(text=self.t("mon_stopped"), fg=SUB)
+            self.nav_status.config(text="●  " + self.t("status_ready"), fg="#65d9a6")
             return
         for i in self.tree.get_children():
             self.tree.delete(i)
@@ -448,6 +538,7 @@ class App:
         self.scan_btn.set_enabled(False)
         self.wifi_btn.set_enabled(False)
         self.detail.config(text=self.t("mon_hint", s=self.interval), fg=BLUE)
+        self.nav_status.config(text="●  " + self.t("mon_on"), fg="#ff6b70")
         threading.Thread(target=self._monitor_loop, daemon=True).start()
 
     def _monitor_loop(self):
@@ -462,7 +553,7 @@ class App:
                 break
             self.root.after(0, self._mon_meta, meta, len(arp))
             if arp:
-                hints = scan.collect_hostnames(timeout=2.0)
+                hints, _ = scan.collect_hostnames(timeout=2.0)
                 with ThreadPoolExecutor(max_workers=16) as ex:
                     futs = {ex.submit(scan.enrich_device, ip, mac, online,
                                       hints.get(ip)): mac
@@ -485,6 +576,9 @@ class App:
         self.stat.config(text=self.t("mon_meta", ip=meta["myip"],
                          iface=meta["iface"], net=meta["net"], n=n,
                          t=time.strftime("%H:%M:%S")), fg=GREEN)
+        high = sum(1 for x in self._rows.values() if x.get("risk") == "HIGH")
+        med = sum(1 for x in self._rows.values() if x.get("risk") == "MED")
+        self._set_metrics(n, high, med, max(0, n - high - med))
 
     def _mon_upsert(self, dev):
         mac = dev["mac"]
@@ -498,6 +592,10 @@ class App:
             iid = self.tree.insert("", "end", tags=(dev["risk"],), values=vals)
             self.by_mac[mac] = {"iid": iid}
         self._rows[iid] = dev
+        online = len(self.by_mac)
+        high = sum(1 for x in self._rows.values() if x.get("risk") == "HIGH")
+        med = sum(1 for x in self._rows.values() if x.get("risk") == "MED")
+        self._set_metrics(online, high, med, max(0, online - high - med))
 
     def _mon_mark_gone(self, present):
         off_zh, off_en = "  (已离线)", "  (offline)"

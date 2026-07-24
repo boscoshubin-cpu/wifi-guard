@@ -8,7 +8,7 @@
 
 扫描同一 WiFi 下的联网设备，识别厂商与设备名，标记疑似隐藏摄像头/偷拍设备。
 
-![platform](https://img.shields.io/badge/platform-macOS-black)
+![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-black)
 ![python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![deps](https://img.shields.io/badge/dependencies-none-brightgreen)
@@ -26,15 +26,23 @@
 
 ## 环境要求
 
-- macOS（用到系统自带的 `arp` / `ping` / `dns-sd` / `smbutil`）
+**macOS**
+- 用到系统自带的 `arp` / `ping` / `system_profiler` / `smbutil`
 - Python 3.9+（macOS 自带，或 `brew install python`）
 - 图形界面需要 Tk：`brew install python-tk`（命令行版 `scan.py` 不需要）
+
+**Windows**
+- 用到系统自带的 `arp` / `ping` / `netsh` / `nbtstat`
+- Python 3.9+，去 [python.org](https://www.python.org/downloads/) 下载安装，
+  **安装时务必勾选 "tcl/tk and IDLE"**（官方安装包默认已勾选，图形界面需要它）
+- > Windows 版没有第三方 CI 环境验证，主要基于 Windows 系统命令的标准行为实现；
+  > 如遇到问题欢迎提 [Issue](https://github.com/boscoshubin-cpu/wifi-guard/issues)。
 
 ## 快速开始
 
 先连上要排查的 WiFi。
 
-### 方式一：构建并双击 App（最推荐）
+### macOS · 方式一：构建并双击 App（最推荐）
 
 ```bash
 git clone https://github.com/boscoshubin-cpu/wifi-guard.git
@@ -47,19 +55,40 @@ open WiFiGuard.app
 首次打开若提示「无法验证开发者」：右键点 App → 选「打开」→ 再点「打开」即可
 （本地自制、未经 Apple 公证，属正常）。
 
-### 方式二：直接跑窗口版
+### macOS · 方式二：直接跑窗口版
 
 ```bash
 python3 app.py          # 或双击 WiFiGuard.command
 ```
 
-### 网页版界面（备选，会开浏览器）
+### Windows
+
+```bat
+git clone https://github.com/boscoshubin-cpu/wifi-guard.git
+cd wifi-guard
+WiFiGuard.bat
+```
+
+或直接双击 `WiFiGuard.bat`。首次弹出 Windows 防火墙提示时点**允许访问**
+（局域网扫描需要收发广播/多播包，这是正常现象）。
+
+想打包成不用装 Python 就能跑的独立 `WiFiGuard.exe`（可选，需要
+[PyInstaller](https://pyinstaller.org/) 作为打包工具，不是运行时依赖）：
+
+```bat
+pip install pyinstaller
+python build_exe.py
+```
+
+生成的 `dist\WiFiGuard.exe` 可以直接拷给别人用。
+
+### 网页版界面（备选，会开浏览器；macOS / Windows 通用）
 
 ```bash
 python3 gui.py    # 自动打开浏览器，结束按 Ctrl+C
 ```
 
-### 命令行
+### 命令行（macOS / Windows 通用）
 
 ```bash
 python3 scan.py            # 基础：扫描局域网设备
@@ -139,6 +168,8 @@ python3 update_oui.py     # 联网重新下载并生成 oui_camera.json
 此工具靠扫描本地网络工作，App 完全在**你自己电脑本地**运行、用**你自己的网络**发现设备，不上传任何数据（仅可选的 MAC 厂商查询会访问 macvendors.com）。
 
 macOS 15+ 首次运行会弹窗「WiFi Guard 想访问本地网络设备」——**必须点「允许」**，否则 mDNS/SSDP 发现不到任何设备。若之前误点了拒绝，去「系统设置 → 隐私与安全性 → 本地网络」里把它打开。
+
+Windows 首次运行会弹出「Windows Defender 防火墙已限制此应用的部分功能」——同样**点「允许访问」**（专用网络、公用网络都建议勾选），否则收不到 mDNS/SSDP 的广播回复。
 
 ## ⚠️ 免责声明
 
