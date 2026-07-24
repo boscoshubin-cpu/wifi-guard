@@ -8,11 +8,17 @@ venv/
 # macOS
 .DS_Store
 
-# 构建产物（用 build_app.sh 生成，不入库）
+# 构建产物 - macOS（用 build_app.sh 生成，不入库）
 WiFiGuard.app/
 AppIcon.icns
 glow.png
 *.iconset/
+
+# 构建产物 - Windows（用 build_exe.py 生成，不入库）
+WiFiGuard.ico
+build/
+dist/
+*.spec
 
 # 本地运行时生成的用户配置
 .wifiguard.json

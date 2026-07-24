@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-WiFi Guard —— 酒店防偷拍网络设备扫描工具 (macOS)
+WiFi Guard —— 酒店防偷拍网络设备扫描工具 (macOS / Windows)
 
 功能：
   1. 扫描当前 WiFi 局域网内所有联网设备
   2. 通过 MAC 地址识别设备厂商（内置常见摄像头/IoT 厂商库）
-  3. 尝试获取设备名称（反向 DNS / mDNS Bonjour / NetBIOS）
+  3. 尝试获取设备名称（反向 DNS / mDNS Bonjour / SSDP / NetBIOS）
   4. 对可疑设备（摄像头、隐蔽 IoT 厂商）标红提示
   5. 可选：扫描周边 WiFi 热点，标记疑似摄像头自建热点
 
@@ -29,6 +29,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+IS_WINDOWS = sys.platform.startswith("win")
+IS_MACOS = sys.platform == "darwin"
+
+# Windows 上跑子进程默认会弹一个黑色控制台窗口，加这个 flag 抑制
+_SUBPROC_FLAGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
 
 # ---------------------------------------------------------------------------
 # 常见「隐藏摄像头 / 偷拍 / 可疑 IoT」厂商 OUI 前缀库
@@ -88,8 +94,9 @@ def _load_extra_oui():
     """加载同目录 oui_camera.json（由 update_oui.py 从真实 IEEE 库生成）。
     内置库优先（中文名更友好），大库只补充未收录的前缀。"""
     import os
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "oui_camera.json")
+    # PyInstaller --onefile 打包后，数据文件被解到 sys._MEIPASS 临时目录
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(base, "oui_camera.json")
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -131,22 +138,51 @@ def sh(cmd, timeout=8):
     """运行 shell 命令，返回 stdout 文本；出错返回空串。"""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout)
+                           timeout=timeout, **_SUBPROC_FLAGS)
         return r.stdout
     except Exception:
         return ""
 
 
+def _local_ip_via_udp():
+    """不依赖任何外部命令，靠 UDP connect 的路由决策拿到本机出网 IP。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("8.8.8.8", 80))     # 不会真的发包，只是决定走哪个网卡
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return None
+
+
 def get_wifi_interface_and_subnet():
     """自动找到活动网卡与所在 /24 网段。返回 (iface, ip, [ip列表])。"""
-    iface = None
-    ip = None
-    # 依次尝试常见接口
-    for name in ("en0", "en1", "en2"):
-        out = sh(["ipconfig", "getifaddr", name]).strip()
-        if out:
-            iface, ip = name, out
-            break
+    iface, ip = None, None
+    if IS_MACOS:
+        for name in ("en0", "en1", "en2"):
+            out = sh(["ipconfig", "getifaddr", name]).strip()
+            if out:
+                iface, ip = name, out
+                break
+    elif IS_WINDOWS:
+        ip = _local_ip_via_udp()
+        if ip:
+            # 从 `ipconfig` 输出里找出这个 IP 所在的适配器名字（仅用于展示）
+            out = sh(["ipconfig"])
+            iface = "Wi-Fi"
+            block = ""
+            for chunk in re.split(r"\r?\n\r?\n", out):
+                if ip in chunk:
+                    block = chunk
+                    break
+            m = re.search(r"^(.+?adapter (.+?)):\s*$", block, re.M)
+            if m:
+                iface = m.group(2).strip()
+    else:
+        ip = _local_ip_via_udp()
+        iface = "eth0"
     if not ip:
         return None, None, []
     net = ipaddress.ip_network(ip + "/24", strict=False)
@@ -156,8 +192,11 @@ def get_wifi_interface_and_subnet():
 
 def ping(host):
     """单次快速 ping，成功返回 host，失败返回 None（用于填充 ARP 表）。"""
-    r = subprocess.run(["ping", "-c", "1", "-W", "300", host],
-                       capture_output=True)
+    if IS_WINDOWS:
+        cmd = ["ping", "-n", "1", "-w", "300", host]
+    else:
+        cmd = ["ping", "-c", "1", "-W", "300", host]
+    r = subprocess.run(cmd, capture_output=True, **_SUBPROC_FLAGS)
     return host if r.returncode == 0 else None
 
 
@@ -173,13 +212,20 @@ def ping_sweep(hosts):
 
 def read_arp():
     """读取系统 ARP 表，返回 {ip: mac}。"""
-    out = sh(["arp", "-a", "-n"])
     table = {}
-    for line in out.splitlines():
-        m = re.search(r"\(([\d.]+)\) at ([0-9a-fA-F:]+)", line)
-        if not m:
-            continue
-        ip, mac = m.group(1), m.group(2)
+    if IS_WINDOWS:
+        out = sh(["arp", "-a"])
+        # Windows 格式: "  192.168.1.1          aa-bb-cc-dd-ee-ff     dynamic"
+        pairs = re.findall(
+            r"(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})",
+            out)
+        raw = [(ip, mac.replace("-", ":")) for ip, mac in pairs]
+    else:
+        out = sh(["arp", "-a", "-n"])
+        raw = [(m.group(1), m.group(2)) for m in
+               re.finditer(r"\(([\d.]+)\) at ([0-9a-fA-F:]+)", out)]
+
+    for ip, mac in raw:
         if mac.lower() in ("ff:ff:ff:ff:ff:ff", "(incomplete)"):
             continue
         # 过滤组播/广播地址（非真实设备）
@@ -246,35 +292,16 @@ def resolve_reverse_dns(ip):
 
 
 def resolve_netbios(ip):
-    """通过 smbutil 拿 NetBIOS 名（Windows/部分 IoT 设备）。"""
-    out = sh(["smbutil", "status", ip], timeout=4)
-    m = re.search(r"Server:\s*(\S+)", out)
-    return m.group(1) if m else ""
-
-
-def scan_mdns(duration=4):
-    """
-    用 dns-sd 浏览 Bonjour/mDNS，返回 {ip 或 name: [服务/名称...]}。
-    这里做一次总的服务发现，收集能看到的设备名与服务类型。
-    """
-    names = []
-    services = []
-    # 浏览所有服务类型
-    try:
-        p = subprocess.Popen(
-            ["dns-sd", "-B", "_services._dns-sd._udp", "local."],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        import time
-        time.sleep(duration)
-        p.terminate()
-        out, _ = p.communicate(timeout=3)
-        for line in out.splitlines():
-            m = re.search(r"_[\w-]+\._(?:tcp|udp)", line)
-            if m:
-                services.append(m.group(0))
-    except Exception:
-        pass
-    return list(set(services)), names
+    """拿目标设备的 NetBIOS 名（Windows/部分 IoT 设备常见）。"""
+    if IS_WINDOWS:
+        out = sh(["nbtstat", "-A", ip], timeout=4)
+        m = re.search(r"^\s*(\S+)\s+<00>\s+UNIQUE", out, re.M)
+        return m.group(1) if m else ""
+    if IS_MACOS:
+        out = sh(["smbutil", "status", ip], timeout=4)
+        m = re.search(r"Server:\s*(\S+)", out)
+        return m.group(1) if m else ""
+    return ""
 
 
 def classify(mac, name, extra=""):
@@ -313,68 +340,35 @@ def color(risk):
 
 def scan_lan(online=False):
     print(f"{BOLD}🔍 WiFi Guard —— 局域网设备扫描{RESET}\n")
-    iface, myip, hosts = get_wifi_interface_and_subnet()
-    if not myip:
-        print(f"{RED}未检测到活动的 WiFi 连接，请先连上酒店 WiFi。{RESET}")
-        return
-    net = ipaddress.ip_network(myip + "/24", strict=False)
-    print(f"本机: {myip} ({iface})   网段: {net}")
     print("正在探测网段内的设备（约 10-20 秒）...\n")
 
-    ping_sweep(hosts)
-    arp = read_arp()
-    # 移除本机、网关广播等
-    arp.pop(myip, None)
+    d = collect_devices(online=online)
+    if not d["ok"]:
+        print(f"{RED}{d['error']}{RESET}")
+        return
 
-    if not arp:
+    print(f"本机: {d['myip']} ({d['iface']})   网段: {d['net']}")
+    devs = d["devices"]
+    if not devs:
         print(f"{YELLOW}未发现其他设备。{RESET}")
         print(f"{DIM}（酒店 WiFi 常开启「客户端隔离」，看不到别人设备属正常，"
               f"此时请改用 --wifi 扫描周边热点。）{RESET}")
         return
 
-    print(f"发现 {len(arp)} 台设备，正在识别名称与厂商...\n")
-
-    mdns_services, _ = scan_mdns(duration=4)
-
-    rows = []
-
-    def enrich(item):
-        ip, mac = item
-        name = resolve_reverse_dns(ip) or resolve_netbios(ip)
-        vendor, risk, reasons = classify(mac, name, mdns_services)
-        if not vendor and online:
-            v = lookup_vendor_online(mac)
-            if v:
-                vendor = v
-                if any(k in v.lower() for k in
-                       ["hikvision", "dahua", "camera", "espressif",
-                        "reolink", "foscam", "axis", "ezviz", "tp-link",
-                        "hangzhou", "shenzhen"]):
-                    if risk == "OK":
-                        risk = "MED"
-                    reasons.append(f"厂商={v}")
-        return ip, mac, name, vendor, risk, reasons
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
-        rows = list(ex.map(enrich, arp.items()))
-
-    # 排序：高风险在前
-    order = {"HIGH": 0, "MED": 1, "OK": 2}
-    rows.sort(key=lambda r: (order.get(r[4], 3), r[0]))
-
+    print(f"发现 {len(devs)} 台设备。\n")
     print(f"{BOLD}{'IP地址':<16}{'MAC地址':<19}{'设备名/厂商':<28}风险{RESET}")
     print("-" * 72)
     suspects = 0
-    for ip, mac, name, vendor, risk, reasons in rows:
-        c = color(risk)
-        label = name or vendor or "(未知设备)"
-        if name and vendor:
-            label = f"{name} / {vendor}"
-        tag = {"HIGH": "⚠️高危", "MED": "⚠️注意", "OK": "正常"}[risk]
-        print(f"{c}{ip:<16}{mac:<19}{label[:26]:<28}{tag}{RESET}")
-        if reasons and risk != "OK":
-            print(f"{DIM}   └ 判定依据: {', '.join(reasons)}{RESET}")
-        if risk in ("HIGH", "MED"):
+    for x in devs:
+        c = color(x["risk"])
+        label = x["name"] or x["vendor"] or x.get("model") or "(未知设备)"
+        if x["name"] and (x["vendor"] or x.get("model")):
+            label = f"{x['name']} / {x['vendor'] or x.get('model')}"
+        tag = {"HIGH": "⚠️高危", "MED": "⚠️注意", "OK": "正常"}[x["risk"]]
+        print(f"{c}{x['ip']:<16}{x['mac']:<19}{label[:26]:<28}{tag}{RESET}")
+        if x["reasons"] and x["risk"] != "OK":
+            print(f"{DIM}   └ 判定依据: {', '.join(x['reasons'])}{RESET}")
+        if x["risk"] in ("HIGH", "MED"):
             suspects += 1
 
     print("-" * 72)
@@ -386,40 +380,21 @@ def scan_lan(online=False):
     else:
         print(f"\n{GREEN}✅ 未发现明显可疑的摄像头类设备。{RESET}")
 
-    if mdns_services:
-        cam = [s for s in mdns_services
-               if any(k in s for k in SUSPECT_MDNS_SVC)]
-        if cam:
-            print(f"\n{YELLOW}⚠️ mDNS 中发现摄像头相关服务: "
-                  f"{', '.join(cam)}{RESET}")
+    if d.get("mdns_cam"):
+        print(f"\n{YELLOW}⚠️ mDNS 中发现摄像头相关服务: "
+              f"{', '.join(d['mdns_cam'])}{RESET}")
 
 
 def scan_wifi():
     """扫描周边 WiFi 热点，标记疑似摄像头自建热点。"""
     print(f"\n{BOLD}📡 扫描周边 WiFi 热点（排查自建热点型偷拍设备）{RESET}\n")
-    # 新版 macOS 移除了 airport，改用 wdutil / system_profiler
-    out = sh(["system_profiler", "SPAirPortDataType"], timeout=20)
-    if "Other Local Wi-Fi Networks" not in out and "Current Network" not in out:
-        print(f"{YELLOW}无法读取周边 WiFi 列表"
-              f"（新版 macOS 限制，可能需要定位权限）。{RESET}")
-        print(f"{DIM}替代方案: 用手机 WiFi 列表手动查看，留意名字像 "
-              f"'CAM-xxxx' / 'ESP_xxxx' / 一串数字 / 'AI-CAM' 的隐蔽热点。{RESET}")
+    d = collect_wifi()
+    if not d["ok"]:
+        print(f"{YELLOW}{d['error']}{RESET}")
         return
-    ssids = re.findall(r"^\s{12,}([^\n:]+):\s*$", out, re.M)
-    seen = set()
-    hits = []
-    for s in ssids:
-        s = s.strip()
-        if not s or s in seen or s in ("PHY Mode", "Channel", "Security"):
-            continue
-        seen.add(s)
-        low = s.lower()
-        if any(k in low for k in ["cam", "ipc", "esp", "spy", "dvr",
-                                  "hidden", "ai-", "recorder"]):
-            hits.append(s)
-    print(f"共发现 {len(seen)} 个 WiFi 热点。")
-    if hits:
-        print(f"{RED}⚠️ 疑似摄像头热点: {', '.join(hits)}{RESET}")
+    print(f"共发现 {d['total']} 个 WiFi 热点。")
+    if d["hits"]:
+        print(f"{RED}⚠️ 疑似摄像头热点: {', '.join(d['hits'])}{RESET}")
     else:
         print(f"{GREEN}✅ 未发现名称可疑的热点。{RESET}")
 
@@ -551,8 +526,12 @@ def _parse_mdns(data, ptrs, srv, a_recs):
 
 
 def probe_mdns(timeout=2.0):
-    """mDNS/Bonjour 发现，返回 {ip: {name}}。
-    覆盖 Apple 设备、Chromecast、打印机、音箱、智能家居等。"""
+    """mDNS/Bonjour 发现，纯标准库多播查询（macOS/Windows/Linux 通用）。
+    返回 (host_info, service_types)：
+      host_info: {ip: {name}}，覆盖 Apple 设备、Chromecast、打印机、音箱等
+      service_types: 网络上出现过的服务/实例名字符串集合，用于摄像头相关
+                     服务判定（如 "_rtsp._tcp.local"），替代旧版对 macOS
+                     专属 dns-sd 命令行工具的依赖。"""
     services = [
         "_services._dns-sd._udp.local", "_device-info._tcp.local",
         "_airplay._tcp.local", "_raop._tcp.local", "_googlecast._tcp.local",
@@ -590,7 +569,7 @@ def probe_mdns(timeout=2.0):
             _parse_mdns(data, ptrs, srv, a_recs)
         s.close()
     except OSError:
-        return {}
+        return {}, set()
 
     result = {}
     # A 记录的主机名作为兜底名（去掉 .local 后缀）
@@ -612,16 +591,18 @@ def probe_mdns(timeout=2.0):
             friendly = friendly.split("@", 1)[1]
         if friendly:
             result.setdefault(ip, {})["name"] = friendly
-    return result
+    return result, set(ptrs)
 
 
 def collect_hostnames(timeout=2.0):
-    """并行跑 SSDP + mDNS，合并成 {ip: {name, model, vendor}}。"""
+    """并行跑 SSDP + mDNS，返回 (hints, mdns_service_types)。
+    hints: {ip: {name, model, vendor}}
+    mdns_service_types: 网络上出现的 mDNS 服务/实例名集合"""
     merged = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         f_mdns = ex.submit(probe_mdns, timeout)
         f_ssdp = ex.submit(probe_ssdp, timeout)
-        mdns = f_mdns.result()
+        mdns, service_types = f_mdns.result()
         ssdp = f_ssdp.result()
     for ip, d in mdns.items():
         merged.setdefault(ip, {}).update({k: v for k, v in d.items() if v})
@@ -632,7 +613,13 @@ def collect_hostnames(timeout=2.0):
                 r[k] = d[k]
         if d.get("name"):
             r["name"] = d["name"]
-    return merged
+    return merged, service_types
+
+
+def find_camera_mdns_services(service_types):
+    """从 mDNS 服务类型集合里挑出摄像头/监控相关的。"""
+    return sorted(s for s in service_types
+                  if any(k in s for k in SUSPECT_MDNS_SVC))
 
 
 def discover():
@@ -681,10 +668,8 @@ def collect_devices(online=False):
     if not meta["ok"]:
         return meta
 
-    mdns_services, _ = scan_mdns(duration=4)
-    cam_svc = [s for s in mdns_services
-               if any(k in s for k in SUSPECT_MDNS_SVC)]
-    hints = collect_hostnames(timeout=2.5)
+    hints, mdns_types = collect_hostnames(timeout=2.5)
+    cam_svc = find_camera_mdns_services(mdns_types)
 
     devices = []
     if arp:
@@ -699,26 +684,57 @@ def collect_devices(online=False):
             "net": meta["net"], "devices": devices, "mdns_cam": cam_svc}
 
 
-def collect_wifi():
-    """返回结构化的周边 WiFi 热点扫描结果。"""
+SUSPECT_SSID_KW = ["cam", "ipc", "esp", "spy", "dvr", "hidden", "ai-",
+                   "recorder"]
+
+
+def _wifi_ssids_macos():
+    # 新版 macOS 移除了 airport，改用 wdutil / system_profiler
     out = sh(["system_profiler", "SPAirPortDataType"], timeout=20)
     if "Other Local Wi-Fi Networks" not in out and \
        "Current Network" not in out:
-        return {"ok": False,
-                "error": "无法读取周边 WiFi 列表（新版 macOS 限制，"
-                         "可能需要定位权限）。请改用手机 WiFi 列表手动查看。"}
-    ssids = re.findall(r"^\s{12,}([^\n:]+):\s*$", out, re.M)
-    seen, hits = [], []
-    for s in ssids:
+        return None, ("无法读取周边 WiFi 列表（新版 macOS 限制，"
+                      "可能需要定位权限）。请改用手机 WiFi 列表手动查看。")
+    raw = re.findall(r"^\s{12,}([^\n:]+):\s*$", out, re.M)
+    ssids, seen = [], set()
+    for s in raw:
         s = s.strip()
         if not s or s in seen or s in ("PHY Mode", "Channel", "Security"):
             continue
-        seen.append(s)
-        low = s.lower()
-        if any(k in low for k in ["cam", "ipc", "esp", "spy", "dvr",
-                                  "hidden", "ai-", "recorder"]):
-            hits.append(s)
-    return {"ok": True, "total": len(seen), "ssids": seen, "hits": hits}
+        seen.add(s)
+        ssids.append(s)
+    return ssids, None
+
+
+def _wifi_ssids_windows():
+    out = sh(["netsh", "wlan", "show", "networks"], timeout=20)
+    if "SSID" not in out:
+        return None, ("无法读取周边 WiFi 列表（可能未开启 WLAN 服务，"
+                      "或该电脑没有 WiFi 网卡）。请改用手机 WiFi 列表手动查看。")
+    raw = re.findall(r"^SSID\s+\d+\s*:\s*(.*)$", out, re.M)
+    ssids, seen = [], set()
+    for s in raw:
+        s = s.strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        ssids.append(s)
+    return ssids, None
+
+
+def collect_wifi():
+    """返回结构化的周边 WiFi 热点扫描结果。"""
+    if IS_WINDOWS:
+        ssids, err = _wifi_ssids_windows()
+    elif IS_MACOS:
+        ssids, err = _wifi_ssids_macos()
+    else:
+        ssids, err = None, "当前系统暂不支持周边 WiFi 扫描。"
+    if ssids is None:
+        return {"ok": False, "error": err}
+    hits = [s for s in ssids
+            if any(k in s.lower() for k in SUSPECT_SSID_KW)]
+    return {"ok": True, "total": len(ssids), "ssids": ssids, "hits": hits}
 
 
 def main():
